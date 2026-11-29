@@ -6,7 +6,7 @@
 #SBATCH --mem=40G
 #SBATCH --output=logs/esm2_%j.out
 #SBATCH --error=logs/esm2_%j.err
-set -euo pipefail
+set -eo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
