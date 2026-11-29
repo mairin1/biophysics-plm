@@ -1730,14 +1730,10 @@ def compute_finite_summaries_and_standardization(
                     observed=stat.n,
                     detail=target,
                 )
-            elif not math.isfinite(std) or std <= 0.0:
-                errors.add(
-                    "standardization",
-                    "nonpositive_or_nonfinite_training_standard_deviation",
-                    pdb_fn=pdb_fn,
-                    observed=format_value(std),
-                    detail=target,
-                )
+            # A constant training target cannot be z-scored. It remains in the
+            # manifest and is explicitly marked inactive for this protein's loss
+            # in train_standardization.tsv. No validation/test/global statistics
+            # are used to alter that decision.
 
     return statistics
 
@@ -1752,15 +1748,38 @@ def write_standardization(
 
     for panel_row in panel:
         pdb_fn = panel_row["pdb_fn"]
+
         for target in ROSETTA_TARGETS:
             stat = statistics[(pdb_fn, target)]
+            std = stat.population_std()
+
+            if stat.n >= 2 and math.isfinite(std) and std > 0.0:
+                loss_active = "1"
+                inactivation_reason = ""
+                transform = "zscore"
+            elif stat.n < 2:
+                loss_active = "0"
+                inactivation_reason = "fewer_than_two_finite_training_labels"
+                transform = "inactive_no_division"
+            elif not math.isfinite(std):
+                loss_active = "0"
+                inactivation_reason = "nonfinite_training_standard_deviation"
+                transform = "inactive_no_division"
+            else:
+                loss_active = "0"
+                inactivation_reason = "constant_finite_training_labels"
+                transform = "inactive_no_division"
+
             rows.append(
                 {
                     "pdb_fn": pdb_fn,
                     "target": target,
                     "finite_train_rows": stat.n,
                     "mean": format_value(stat.mean),
-                    "std_population_ddof0": format_value(stat.population_std()),
+                    "std_population_ddof0": format_value(std),
+                    "training_loss_active": loss_active,
+                    "training_loss_inactivation_reason": inactivation_reason,
+                    "training_transform": transform,
                     "standardization_provenance_id": STANDARDIZATION_ID,
                 }
             )
@@ -1773,6 +1792,9 @@ def write_standardization(
             "finite_train_rows",
             "mean",
             "std_population_ddof0",
+            "training_loss_active",
+            "training_loss_inactivation_reason",
+            "training_transform",
             "standardization_provenance_id",
         ],
         rows,
@@ -1789,6 +1811,7 @@ def write_manifests(
     output: Path,
     tsv_path: Path,
     db_path: Path,
+    statistics: dict[tuple[str, str], RunningStats],
 ) -> None:
     manifest_partial = output / "manifest.partial"
     manifest_final = output / "manifest"
@@ -1796,6 +1819,12 @@ def write_manifests(
     if manifest_partial.exists():
         shutil.rmtree(manifest_partial)
     manifest_partial.mkdir(parents=True)
+
+    write_standardization(
+        path=manifest_partial / "train_standardization.tsv",
+        panel=panel,
+        statistics=statistics,
+    )
 
     panel_by_pdb_fn = {row["pdb_fn"]: row for row in panel}
     label_query = (
@@ -1952,6 +1981,11 @@ def write_manifests(
             "fit_subset": "selected six-protein train partition only",
             "grouping": ["pdb_fn", "target"],
             "standard_deviation": "population standard deviation, ddof=0",
+            "zero_variance_policy": (
+                "Retain raw labels and mean/std provenance, but set "
+                "training_loss_active=0 for that (pdb_fn, target); "
+                "never divide by zero and never fit from validation/test/global labels."
+            ),
             "validation_and_test_labels_used_for_fit": False,
         },
     }
@@ -2203,15 +2237,6 @@ def main() -> int:
             )
             return 2
 
-        manifest_partial = args.output / "manifest.partial"
-        manifest_partial.mkdir(parents=True, exist_ok=False)
-        write_standardization(
-            path=manifest_partial / "train_standardization.tsv",
-            panel=panel,
-            statistics=statistics,
-        )
-        manifest_partial.rmdir()
-
         write_manifests(
             db=db,
             stage=stage,
@@ -2221,6 +2246,7 @@ def main() -> int:
             output=args.output,
             tsv_path=args.tsv,
             db_path=args.db,
+            statistics=statistics,
         )
 
         errors.close()
