@@ -20,6 +20,10 @@ from .data import BatchCollator, ManifestStream, Standardization, count_manifest
 from .model import ESM2RosettaRegressor
 from .preflight import run_preflight
 
+import signal
+import time
+from typing import Any, Callable
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -68,9 +72,14 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable activation checkpointing; not recommended for ESM-2 650M.",
     )
+    parser.add_argument("--max-train-seconds", type=int, default=None)
+    parser.add_argument("--max-optimizer-steps", type=int, default=0)
+    parser.add_argument("--checkpoint-every-optimizer-steps", type=int, default=250)
 
     return parser.parse_args()
 
+class StopRequested(Exception):
+    """Raised when Slurm or the user requests a graceful stop."""
 
 def masked_mse(
     prediction: torch.Tensor,
@@ -152,6 +161,44 @@ def save_best_checkpoint(
     torch.save(payload, temporary_path)
     temporary_path.replace(path)
 
+def save_last_checkpoint(
+    *,
+    path: Path,
+    model: ESM2RosettaRegressor,
+    optimizer: AdamW,
+    scheduler: LambdaLR,
+    epoch: int,
+    microbatch_index: int,
+    global_update: int,
+    best_epoch: int | None,
+    best_validation_mse: float,
+    stop_reason: str | None,
+    arguments: dict[str, Any],
+) -> None:
+    """Save state after a completed optimizer update.
+
+    This file is deliberately overwritten atomically: it is a recovery
+    artifact, unlike best_validation_mse.pt, which is immutable within a run.
+    """
+    temporary_path = path.with_suffix(".tmp")
+
+    payload = {
+        "checkpoint_type": "last_safe_optimizer_boundary",
+        "model_name": MODEL_NAME,
+        "epoch": epoch,
+        "microbatch_index": microbatch_index,
+        "global_update": global_update,
+        "best_epoch": best_epoch,
+        "best_validation_mse": best_validation_mse,
+        "stop_reason": stop_reason,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+        "arguments": arguments,
+    }
+
+    torch.save(payload, temporary_path)
+    temporary_path.replace(path)
 
 @torch.inference_mode()
 def evaluate_validation(
@@ -160,6 +207,7 @@ def evaluate_validation(
     loader: DataLoader,
     device: torch.device,
     precision: str,
+    should_stop: Callable[[], bool] | None = None,
 ) -> float:
     model.eval()
 
@@ -167,6 +215,9 @@ def evaluate_validation(
     total_active_labels = 0
 
     for batch in loader:
+        if should_stop is not None and should_stop():
+            raise StopRequested("Stop requested during validation.")
+
         input_ids = batch["input_ids"].to(device, non_blocking=True)
         attention_mask = batch["attention_mask"].to(device, non_blocking=True)
         labels = batch["labels"].to(device, non_blocking=True)
@@ -187,7 +238,6 @@ def evaluate_validation(
         raise RuntimeError("Validation split has no active finite labels.")
 
     return total_squared_error / total_active_labels
-
 
 def append_metrics(path: Path, row: dict[str, Any]) -> None:
     exists = path.exists()
@@ -220,6 +270,36 @@ def append_metrics(path: Path, row: dict[str, Any]) -> None:
 def main() -> int:
     args = parse_args()
 
+    training_started_at = time.monotonic()
+    deadline = (
+        training_started_at + args.max_train_seconds
+        if args.max_train_seconds is not None
+        else None
+    )
+
+    stop_requested = False
+
+    def request_stop(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, request_stop)
+
+    if args.max_train_seconds is not None and args.max_train_seconds < 1:
+        raise RuntimeError("max_train_seconds must be positive when provided.")
+
+    if args.max_optimizer_steps < 0:
+        raise RuntimeError("max_optimizer_steps must be zero or positive.")
+
+    if args.checkpoint_every_optimizer_steps < 1:
+        raise RuntimeError(
+            "checkpoint_every_optimizer_steps must be at least one."
+        )
+    
     if args.min_epochs < 1 or args.max_epochs < args.min_epochs:
         raise RuntimeError("Require 1 <= min_epochs <= max_epochs.")
 
@@ -280,7 +360,11 @@ def main() -> int:
     ) * args.effective_batch_size
     microbatches_per_epoch = usable_examples // args.microbatch_size
     updates_per_epoch = usable_examples // args.effective_batch_size
-    total_updates = updates_per_epoch * args.max_epochs
+    epoch_limited_updates = updates_per_epoch * args.max_epochs
+    total_updates = epoch_limited_updates
+
+    if args.max_optimizer_steps > 0:
+        total_updates = min(total_updates, args.max_optimizer_steps)
 
     if updates_per_epoch == 0:
         raise RuntimeError(
@@ -384,7 +468,10 @@ def main() -> int:
             "usable_examples_per_epoch": usable_examples,
             "dropped_examples_per_epoch": train_examples - usable_examples,
             "updates_per_epoch": updates_per_epoch,
-            "maximum_updates": total_updates,
+            "epoch_limited_maximum_updates": epoch_limited_updates,
+            "scheduler_total_updates": total_updates,
+            "max_optimizer_steps": args.max_optimizer_steps,
+            "max_train_seconds": args.max_train_seconds,
             "warmup_fraction": 0.05,
             "cosine_final_lr_fraction": 0.10,
             "max_epochs": args.max_epochs,
@@ -417,9 +504,29 @@ def main() -> int:
     best_validation_mse = float("inf")
     stale_epochs = 0
     global_update = 0
-    best_epoch = None
+    best_epoch: int | None = None
+    completed_epochs = 0
+    final_validation_mse: float | None = None
+    termination_reason = "max_epochs"
+
     metrics_path = args.run_dir / "epoch_metrics.tsv"
     best_checkpoint = args.run_dir / "best_validation_mse.pt"
+    last_checkpoint = args.run_dir / "last_checkpoint.pt"
+
+    def current_stop_reason() -> str | None:
+        if stop_requested:
+            return "external_signal"
+
+        if deadline is not None and time.monotonic() >= deadline:
+            return "max_train_seconds"
+
+        if (
+            args.max_optimizer_steps > 0
+            and global_update >= args.max_optimizer_steps
+        ):
+            return "max_optimizer_steps"
+
+        return None
 
     for epoch in range(1, args.max_epochs + 1):
         model.train()
@@ -429,14 +536,26 @@ def main() -> int:
         total_loss_sum = 0.0
         active_label_count = 0
         l2sp_sum = 0.0
+        last_microbatch_index = -1
+        stop_reason: str | None = None
+
         optimizer.zero_grad(set_to_none=True)
 
         for microbatch_index, batch in enumerate(train_loader):
+            last_microbatch_index = microbatch_index
+
             if microbatch_index >= microbatches_per_epoch:
                 break
 
+            stop_reason = current_stop_reason()
+            if stop_reason is not None:
+                break
+
             input_ids = batch["input_ids"].to(device, non_blocking=True)
-            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(
+                device,
+                non_blocking=True,
+            )
             labels = batch["labels"].to(device, non_blocking=True)
             label_mask = batch["label_mask"].to(device, non_blocking=True)
 
@@ -454,13 +573,16 @@ def main() -> int:
             l2sp_penalty = model.l2sp_penalty()
 
             if args.condition == "L2SP":
-                total_loss = supervised_mse + args.l2sp_lambda * l2sp_penalty
+                total_loss = (
+                    supervised_mse + args.l2sp_lambda * l2sp_penalty
+                )
             else:
                 total_loss = supervised_mse
 
             if not torch.isfinite(total_loss):
                 raise RuntimeError(
-                    f"Non-finite loss at epoch={epoch}, microbatch={microbatch_index}."
+                    f"Non-finite loss at epoch={epoch}, "
+                    f"microbatch={microbatch_index}."
                 )
 
             scaler.scale(total_loss / accumulation_steps).backward()
@@ -471,6 +593,13 @@ def main() -> int:
             l2sp_sum += float(l2sp_penalty.detach().item())
 
             if (microbatch_index + 1) % accumulation_steps == 0:
+                # Do not start an optimizer update once a deadline or signal
+                # has been observed. Discard the partial accumulated gradient.
+                stop_reason = current_stop_reason()
+                if stop_reason is not None:
+                    optimizer.zero_grad(set_to_none=True)
+                    break
+
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(
                     model.parameters(),
@@ -482,6 +611,111 @@ def main() -> int:
                 scheduler.step()
                 global_update += 1
 
+                if (
+                    global_update
+                    % args.checkpoint_every_optimizer_steps
+                    == 0
+                ):
+                    save_last_checkpoint(
+                        path=last_checkpoint,
+                        model=model,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        epoch=epoch,
+                        microbatch_index=microbatch_index,
+                        global_update=global_update,
+                        best_epoch=best_epoch,
+                        best_validation_mse=best_validation_mse,
+                        stop_reason=None,
+                        arguments=vars(args),
+                    )
+
+            stop_reason = current_stop_reason()
+            if stop_reason is not None:
+                optimizer.zero_grad(set_to_none=True)
+                break
+
+        # A time or fixed-step budget was reached partway through an epoch.
+        # Save immediately, then use the reserved Slurm time for one final
+        # complete validation pass.
+        if stop_reason is not None:
+            optimizer.zero_grad(set_to_none=True)
+
+            save_last_checkpoint(
+                path=last_checkpoint,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                epoch=epoch,
+                microbatch_index=last_microbatch_index,
+                global_update=global_update,
+                best_epoch=best_epoch,
+                best_validation_mse=best_validation_mse,
+                stop_reason=stop_reason,
+                arguments=vars(args),
+            )
+
+            termination_reason = stop_reason
+            print(
+                f"[stop] reason={stop_reason}; "
+                f"epoch={epoch}; global_update={global_update}",
+                flush=True,
+            )
+
+            # A Slurm/user signal means leave immediately. A self-imposed
+            # budget has reserved job time available for final validation.
+            if stop_reason != "external_signal":
+                try:
+                    final_validation_mse = evaluate_validation(
+                        model=model,
+                        loader=val_loader,
+                        device=device,
+                        precision=args.precision,
+                        should_stop=lambda: stop_requested,
+                    )
+                except StopRequested:
+                    termination_reason = "external_signal"
+                else:
+                    if final_validation_mse < (
+                        best_validation_mse - args.min_delta
+                    ):
+                        best_validation_mse = final_validation_mse
+                        best_epoch = epoch
+                        stale_epochs = 0
+
+                        save_best_checkpoint(
+                            path=best_checkpoint,
+                            model=model,
+                            optimizer=optimizer,
+                            scheduler=scheduler,
+                            epoch=epoch,
+                            global_update=global_update,
+                            validation_mse=final_validation_mse,
+                            arguments=vars(args),
+                        )
+
+                    write_json(
+                        args.run_dir / "final_budget_validation.json",
+                        {
+                            "completed_at_utc": utc_now(),
+                            "epoch": epoch,
+                            "global_update": global_update,
+                            "termination_reason": termination_reason,
+                            "validation_mse": final_validation_mse,
+                            "best_validation_mse": best_validation_mse,
+                            "best_epoch": best_epoch,
+                        },
+                    )
+
+                    print(
+                        f"[final-validation] "
+                        f"validation_mse={final_validation_mse}; "
+                        f"best_validation_mse={best_validation_mse}",
+                        flush=True,
+                    )
+
+            break
+
         if active_label_count == 0:
             raise RuntimeError("Training epoch had no active labels.")
 
@@ -489,12 +723,34 @@ def main() -> int:
         train_total_loss = total_loss_sum / microbatches_per_epoch
         l2sp_mean = l2sp_sum / microbatches_per_epoch
 
-        validation_mse = evaluate_validation(
-            model=model,
-            loader=val_loader,
-            device=device,
-            precision=args.precision,
-        )
+        try:
+            validation_mse = evaluate_validation(
+                model=model,
+                loader=val_loader,
+                device=device,
+                precision=args.precision,
+                should_stop=lambda: stop_requested,
+            )
+        except StopRequested:
+            optimizer.zero_grad(set_to_none=True)
+
+            save_last_checkpoint(
+                path=last_checkpoint,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                epoch=epoch,
+                microbatch_index=last_microbatch_index,
+                global_update=global_update,
+                best_epoch=best_epoch,
+                best_validation_mse=best_validation_mse,
+                stop_reason="external_signal",
+                arguments=vars(args),
+            )
+
+            termination_reason = "external_signal"
+            print("[stop] received signal during validation.", flush=True)
+            break
 
         improved = validation_mse < (best_validation_mse - args.min_delta)
 
@@ -529,6 +785,7 @@ def main() -> int:
             "l2sp_penalty_mean": l2sp_mean,
         }
         append_metrics(metrics_path, metrics)
+        completed_epochs = epoch
 
         print(
             "[epoch] "
@@ -537,6 +794,7 @@ def main() -> int:
         )
 
         if epoch >= args.min_epochs and stale_epochs >= args.patience:
+            termination_reason = "early_stopping"
             print(
                 f"[early-stop] epoch={epoch}; "
                 f"best_epoch={best_epoch}; "
@@ -545,6 +803,70 @@ def main() -> int:
             )
             break
 
+        # If the deadline elapsed during a completed epoch's validation,
+        # finish cleanly rather than beginning another epoch.
+        stop_reason = current_stop_reason()
+        if stop_reason is not None:
+            termination_reason = stop_reason
+
+            save_last_checkpoint(
+                path=last_checkpoint,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                epoch=epoch,
+                microbatch_index=last_microbatch_index,
+                global_update=global_update,
+                best_epoch=best_epoch,
+                best_validation_mse=best_validation_mse,
+                stop_reason=stop_reason,
+                arguments=vars(args),
+            )
+            break
+
+    has_validation_result = best_epoch is not None
+
+    write_json(
+        args.run_dir / "training_summary.json",
+        {
+            "completed_at_utc": utc_now(),
+            "status": "PASS" if has_validation_result else "INCOMPLETE",
+            "condition": args.condition,
+            "termination_reason": termination_reason,
+            "elapsed_wall_seconds": time.monotonic() - training_started_at,
+            "completed_epochs": completed_epochs,
+            "global_updates_completed": global_update,
+            "best_epoch": best_epoch,
+            "best_validation_mse": (
+                best_validation_mse if has_validation_result else None
+            ),
+            "final_budget_validation_mse": final_validation_mse,
+            "best_checkpoint": (
+                str(best_checkpoint) if best_checkpoint.exists() else None
+            ),
+            "last_checkpoint": (
+                str(last_checkpoint) if last_checkpoint.exists() else None
+            ),
+            "checkpoint_selection": "Rosetta validation MSE only",
+            "proteingym_used_for_model_selection": False,
+        },
+    )
+
+    if not has_validation_result:
+        print(
+            "INCOMPLETE: no full validation pass completed before stopping.",
+            flush=True,
+        )
+        return 1
+
+    print(
+        f"PASS: condition={args.condition}; "
+        f"termination_reason={termination_reason}; "
+        f"best_epoch={best_epoch}; "
+        f"best_validation_mse={best_validation_mse}",
+        flush=True,
+    )
+    return 0
     write_json(
         args.run_dir / "training_summary.json",
         {

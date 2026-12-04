@@ -6,7 +6,8 @@
 #SBATCH --mem=40G
 #SBATCH --output=logs/esm2_%j.out
 #SBATCH --error=logs/esm2_%j.err
-set -eo pipefail
+
+set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
@@ -15,12 +16,34 @@ module load miniforge/24.3.0-0
 eval "$(conda shell.bash hook)"
 conda activate esm2-run
 
-# This launcher refuses to start training unless the standalone validation
-# manifest exists and its validation_summary.json reports PASS.
 manifest_dir="${MANIFEST_DIR:-results/esm2_metl6/full_validation/manifest}"
 run_root="${RUN_ROOT:-results/esm2_metl6/runs}"
 
-# ESM-2 650M defaults. Override through environment variables if necessary.
+# A single meaningful run is the default.
+# For a short three-condition screen:
+#   CONDITIONS="GENTLE L2SP PARTIAL" sbatch launch_esm2_metl6.sh
+conditions="${CONDITIONS:-GENTLE}"
+read -r -a condition_list <<< "$conditions"
+
+if (( ${#condition_list[@]} == 0 )); then
+    echo "No conditions supplied." >&2
+    exit 2
+fi
+
+# Reserve time for final validation, checkpoint serialization, and scheduler
+# variation. With one condition this gives 5 hours of training; with three,
+# it gives 100 minutes each.
+session_minutes="${SESSION_MINUTES:-360}"
+reserve_minutes="${RESERVE_MINUTES:-60}"
+usable_train_seconds=$(( (session_minutes - reserve_minutes) * 60 ))
+per_condition_train_seconds=$(( usable_train_seconds / ${#condition_list[@]} ))
+
+if (( per_condition_train_seconds <= 0 )); then
+    echo "Training budget is nonpositive." >&2
+    exit 2
+fi
+
+# ESM-2 650M defaults.
 microbatch_size="${MICROBATCH_SIZE:-1}"
 effective_batch_size="${EFFECTIVE_BATCH_SIZE:-64}"
 validation_batch_size="${VALIDATION_BATCH_SIZE:-4}"
@@ -33,8 +56,10 @@ gentle_encoder_lr="${GENTLE_ENCODER_LR:-2e-6}"
 head_lr="${HEAD_LR:-1e-3}"
 l2sp_lambda="${L2SP_LAMBDA:-0.1}"
 
-# Run one condition with: CONDITIONS=GENTLE bash launch_esm2_metl6.sh
-conditions="${CONDITIONS:-GENTLE L2SP PARTIAL}"
+# 0 means “no explicit optimizer-step limit”; the wall-clock budget remains on.
+# After a short profiling run, set this to a measured, reproducible cap.
+max_optimizer_steps="${MAX_OPTIMIZER_STEPS:-0}"
+checkpoint_every_steps="${CHECKPOINT_EVERY_STEPS:-250}"
 
 mkdir -p "$run_root"
 
@@ -43,7 +68,11 @@ if [[ "${LOCAL_FILES_ONLY:-0}" == "1" ]]; then
     local_only_args+=(--local-files-only)
 fi
 
-for condition in $conditions; do
+echo "Conditions: ${condition_list[*]}"
+echo "Per-condition training budget: ${per_condition_train_seconds}s"
+echo "Optimizer-step cap: ${max_optimizer_steps}"
+
+for condition in "${condition_list[@]}"; do
     condition_lower="$(printf '%s' "$condition" | tr '[:upper:]' '[:lower:]')"
     run_dir="${run_root}/${condition_lower}_seed${seed}"
 
@@ -68,5 +97,8 @@ for condition in $conditions; do
         --gentle-encoder-lr "$gentle_encoder_lr" \
         --head-lr "$head_lr" \
         --l2sp-lambda "$l2sp_lambda" \
+        --max-train-seconds "$per_condition_train_seconds" \
+        --max-optimizer-steps "$max_optimizer_steps" \
+        --checkpoint-every-optimizer-steps "$checkpoint_every_steps" \
         "${local_only_args[@]}"
 done
